@@ -1,9 +1,13 @@
-"""Calculate a capacitor bank for a coil with a current rise and flat top."""
-
+"""
+Calculate a capacitor bank for a coil with a current rise and flat top.
+Kenneth Petersen
+18/08/2026
+"""
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import brentq
 
+# First specify some constants for the system that we use later
 
 # Capacitor module
 C_module = 92  # Capacitance [F]
@@ -21,33 +25,30 @@ MMF_target = 3.8e6  # Required ampere-turns [A turns]
 n_coils = 16  # Coils connected in series
 COIL_HEIGHT = 1.43  # Height of one turn [m]
 COIL_WIDTH = 1.39  # Width of one turn [m]
-WINDING_STACK_MM = 40  # Dimension shared between the turns [mm]
-CONNECTION_CONDUCTOR_COUNT = 1  # Connections use the cross-section of one turn
-LENGTH_CONNECTION_M = 25  # Total length of series connections [m]
-CONDUCTOR_WIDTH_MM = 100  # Width of each turn [mm]
-INSULATION_MM = 1  # Insulation between adjacent turns [mm]
+
+CONNECTION_CONDUCTOR_COUNT = 1  # Connections use the cross-section of one turn (idk what we will do irl.)
+LENGTH_CONNECTION_M = 25  # Total length of connections outside of actual coil[m]
+WINDING_STACK_MM = 40  # Dimension shared between the turns (full height of busbar(s))[mm]
+CONDUCTOR_WIDTH_MM = 100  # Width of each turn (busbar width)[mm]
+INSULATION_MM = 1  # Insulation between turns [mm]
 COPPER_RESISTIVITY = 1.71e-8  # Oxygen-free copper at 20 C [ohm m]
 COPPER_DENSITY = 8960  # Copper density [kg/m^3]
-COPPER_PRICE_EUR_PER_KG = 14.4534
+COPPER_PRICE_EUR_PER_KG = 14.4534 # This is just an estimate we will make coils out of it so price will be quite a bit higher...
 
 # Capacitor-bank cabinets
-MODULES_PER_CABINET = 10
-CABINET_COST_EUR = 40_000
-COPPER_ADDED_PERCENTAGES = (0, 10, 15, 20, 25, 30, 40, 50, 80, 100, 150, 200, 300)
+MODULES_PER_CABINET = 10    # How many modules fit inside one cabinet from skeleton
+CABINET_COST_EUR = 40_000   # An estimate price of a cabinet, todo is get a better quote from skeleton
+COPPER_ADDED_PERCENTAGES = (0, 10, 15, 20, 25, 30, 40, 50, 80, 100, 150, 200, 300) # The list we iterate over for copper to add to our coil
 
 # Known inductance used to estimate other turn counts with L proportional to N^2
 L_ref = 1.6e-3  # Inductance at N_ref [H]
-N_ref = 3
+N_ref = 3 # The amount of turns this inductance is defined at
 
-
+# This is where the coil paramters are calculated based on the constants, with the ability to do it for more copper or less turns
 def calculate_coil(n_turns, copper_added_percent=0):
-    """Calculate all electrical coil values from turns, dimensions, and copper area."""
-
     # Insulation is subtracted from the fixed 40 mm winding stack. The remaining
     # copper thickness is divided equally among all turns.
     available_copper_stack_mm = WINDING_STACK_MM - (n_turns - 1) * INSULATION_MM
-    if available_copper_stack_mm <= 0:
-        raise ValueError("There is no room for copper after adding the insulation layers")
     copper_thickness_per_turn_mm = available_copper_stack_mm / n_turns
 
     # Added copper is represented by extra conductor width; the shared stack stays 40 mm.
@@ -96,26 +97,22 @@ def calculate_coil(n_turns, copper_added_percent=0):
         "n_parallel_min": n_parallel_min,
     }
 
-
+# Simple helper for i(t) uncontrolled
 def uncontrolled_current(t, I_scale, s1, s2):
-    """Return current during the uncontrolled overdamped RLC rise."""
     return I_scale * (np.exp(s1 * t) - np.exp(s2 * t))
 
-
+# Helper for i(t) freewheeling in low side diode. The current decays to zero with a time constant of L/R, but the diode voltage drop offsets the current by V_F/R.
 def diode_freewheel_current(t, I_freewheel_0, R_coil, L_coil):
-    """Return coil current after the capacitor is disconnected and the diode freewheels."""
     # Phase-3 KVL: L_coil * di/dt + R_coil * i + V_F = 0.
     I_diode_offset = V_F / R_coil
     I_coil = (I_freewheel_0 + I_diode_offset) * np.exp(-t * R_coil / L_coil) - I_diode_offset
-    return np.maximum(I_coil, 0.0)
+    return np.maximum(I_coil, 0.0) # go to zero and stay there, don't go negative
 
 
+# Work out when the diode freewheel current reaches zero and how much energy was in the coil when it started
 def calculate_diode_freewheel(coil, I_freewheel_0):
-    """Calculate the RL-plus-diode decay from I_freewheel_0 to zero current."""
     R_coil = coil["R_coil"]
     L_coil = coil["L_coil"]
-    if R_coil <= 0 or L_coil <= 0 or V_F <= 0:
-        raise ValueError("R_coil, L_coil, and V_F must be positive for diode freewheeling")
 
     tau_RL = L_coil / R_coil
     t_freewheel = tau_RL * np.log1p(I_freewheel_0 * R_coil / V_F)
@@ -128,8 +125,8 @@ def calculate_diode_freewheel(coil, I_freewheel_0):
     }
 
 
+# Combine the modules into one bank: parallel adds capacitance and current, series adds voltage and ESR
 def calculate_capacitor_bank(n_parallel, n_series):
-    """Calculate the equivalent electrical values of a series/parallel capacitor bank."""
     return {
         "n_parallel": n_parallel,
         "n_series": n_series,
@@ -141,8 +138,8 @@ def calculate_capacitor_bank(n_parallel, n_series):
     }
 
 
+# Calculate one full pulse: uncontrolled current rise, PWM flat top, then freewheel through the diode
 def calculate_discharge(n_parallel, n_series, coil):
-    """Calculate the RLC rise, controlled flat top, and diode-freewheel decay."""
     bank = calculate_capacitor_bank(n_parallel, n_series)
     C_bank = bank["C_bank"]
     V_C0 = bank["V_C0"]
@@ -224,8 +221,8 @@ def calculate_discharge(n_parallel, n_series, coil):
     }
 
 
+# For each series count, add parallel modules until the bank gives us the requested flat-top time
 def optimize_banks(coil, t_flat_target=1.0, n_series_max=6, n_parallel_max=1000):
-    """Find the smallest parallel count for every allowed series count."""
     options = {}
     V_C_min_without_ESR = coil["I_target"] * coil["R_coil"] + V_CE_sat
 
@@ -243,31 +240,23 @@ def optimize_banks(coil, t_flat_target=1.0, n_series_max=6, n_parallel_max=1000)
     return options
 
 
+# From the working banks just pick the one with the fewest modules
 def find_best_bank(options):
-    """Return the feasible option with the lowest total module count."""
     feasible_options = [result for result in options.values() if result is not None]
     return min(feasible_options, key=lambda result: result["n_modules"], default=None)
 
 
+# Cabinets are bought as complete cabinets so always round the module count up
 def calculate_cabinet_count(n_modules, modules_per_cabinet=MODULES_PER_CABINET):
-    """Return the number of cabinets, rounding up to the next complete cabinet."""
-    if n_modules < 0:
-        raise ValueError("n_modules cannot be negative")
-    if modules_per_cabinet <= 0:
-        raise ValueError("modules_per_cabinet must be positive")
     return (n_modules + modules_per_cabinet - 1) // modules_per_cabinet
 
 
+# Run every turns/copper combination and collect the coil, bank and cabinet costs for comparing later
 def calculate_tradeoff_data(copper_price_per_kg=COPPER_PRICE_EUR_PER_KG, n_turns_options=(1, 2, 3),
                             copper_percentages=COPPER_ADDED_PERCENTAGES,
                             t_flat_target=1.0, n_series_max=5, n_parallel_max=1000,
                             modules_per_cabinet=MODULES_PER_CABINET, cabinet_cost_eur=CABINET_COST_EUR):
-    """Calculate copper, optimized bank, cabinet, and cost data for each coil option."""
-
     copper_percentages = tuple(sorted(copper_percentages))
-    if any(copper_added_percent < 0 for copper_added_percent in copper_percentages):
-        raise ValueError("copper_percentages cannot contain negative values")
-
     cases_by_turns = {}
     for n_turns in n_turns_options:
         cases = []
@@ -304,10 +293,10 @@ def calculate_tradeoff_data(copper_price_per_kg=COPPER_PRICE_EUR_PER_KG, n_turns
     }
 
 
+# Print the full cost table and mark the cheapest amount of added copper for each turn count
 def print_copper_cost_summary(copper_price_per_kg=COPPER_PRICE_EUR_PER_KG, n_turns_options=(1, 2, 3),
                               copper_percentages=COPPER_ADDED_PERCENTAGES,
                               t_flat_target=1.0, n_series_max=5, n_parallel_max=1000):
-    """Print copper and capacitor-bank costs for every tested copper level."""
     tradeoff_data = calculate_tradeoff_data(
         copper_price_per_kg=copper_price_per_kg,
         n_turns_options=n_turns_options,
@@ -360,9 +349,9 @@ def print_copper_cost_summary(copper_price_per_kg=COPPER_PRICE_EUR_PER_KG, n_tur
     return tradeoff_data
 
 
+# A shorter printout if we only want to see the best bank for every coil option
 def print_turn_copper_results(n_turns_options=(1, 2, 3), copper_percentages=COPPER_ADDED_PERCENTAGES,
                               t_flat_target=1.0, n_series_max=5, n_parallel_max=1000):
-    """Print the cheapest bank for each turn count and copper area."""
     print(f"\nCheapest banks for a {t_flat_target:.2f} s flat top")
 
     for n_turns in n_turns_options:
@@ -379,8 +368,8 @@ def print_turn_copper_results(n_turns_options=(1, 2, 3), copper_percentages=COPP
                 print(f"  +{copper_added_percent}% copper: R = {coil['R_coil'] * 1e3:.3f} mOhm, best/cheapest = {best['n_series']}s x {best['n_parallel']}p = {best['n_modules']} modules, stop at V_C(t2) = {best['V_C_min']:.1f} V")
 
 
+# Print the result for each series count before picking the bank with the fewest total modules
 def print_bank_options(options, t_flat_target=1.0):
-    """Print each series option and identify the bank with the fewest modules."""
     print(f"Banks that provide at least {t_flat_target:.2f} s of flat top:")
     for n_series, result in options.items():
         if result is None:
@@ -395,8 +384,8 @@ def print_bank_options(options, t_flat_target=1.0):
         print(f"Best/cheapest: {best['n_parallel']}p x {best['n_series']}s, {best['n_modules']} modules, flat top {best['t_flat']:.2f} s")
 
 
+# Print the useful electrical numbers from one discharge calculation
 def print_results(result):
-    """Print the main results of one discharge case."""
     if result is None:
         print("Couldn't reach target current")
         return
@@ -421,8 +410,8 @@ def print_results(result):
     print(f"Bank rating: {result['I_peak_bank'] / 1e3:.2f} kA, C = {result['C_bank']:.2f} F, V = {result['V_C0']:.2f} V, ESR = {result['R_ESR_bank']:.6f} ohm")
 
 
+# Plot capacitor voltage and coil current through the rise, flat top and diode freewheel phases
 def plot_discharge_phases(result, show=True):
-    """Plot the RLC rise, controlled flat top, and diode-freewheel decay."""
     if result is None:
         print("Couldn't reach target current")
         return
@@ -483,6 +472,8 @@ def plot_discharge_phases(result, show=True):
     t2 = result["t_flat_end"]
     current_axis.axvline(t1, color="0.35", linestyle=":")
     current_axis.axvline(t2, color="0.35", linestyle=":")
+
+    # Add a label for T1 and T2 to show t flat top
     current_axis.text(t1, 0.03, f"t1 = {t1:.2f} s", rotation=90,
                       transform=current_axis.get_xaxis_transform(),
                       ha="right", va="bottom", fontsize=9,
