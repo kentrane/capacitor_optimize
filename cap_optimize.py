@@ -221,6 +221,31 @@ def calculate_discharge(n_parallel, n_series, coil):
     }
 
 
+def calculate_energy_losses(result):
+    """Return capacitor ESR, IGBT, coil, and diode energy losses for one complete pulse."""
+    coil = result["coil"]
+    I_target = coil["I_target"]
+    s1, s2, t1 = result["s1"], result["s2"], result["t_target"]
+    integral_I2_rise = result["I_scale"]**2 * (
+        np.expm1(2 * s1 * t1) / (2 * s1)
+        - 2 * np.expm1((s1 + s2) * t1) / (s1 + s2)
+        + np.expm1(2 * s2 * t1) / (2 * s2)
+    )
+    Q_rise = result["C_bank"] * (result["V_C0"] - result["V_C_target"])
+    t_IGBT_on_flat = result["C_bank"] * (result["V_C_target"] - result["V_C_disconnect"]) / I_target
+    Q_freewheel = I_target * coil["L_coil"] / coil["R_coil"] - V_F * result["t_freewheel"] / coil["R_coil"]
+    E_diode_freewheel = V_F * Q_freewheel
+
+    E_ESR_loss = result["R_ESR_bank"] * (integral_I2_rise + I_target**2 * t_IGBT_on_flat)
+    E_IGBT_loss = V_CE_sat * (Q_rise + I_target * t_IGBT_on_flat)
+    E_coil_loss = coil["R_coil"] * (integral_I2_rise + I_target**2 * result["t_flat"])
+    E_coil_loss += result["E_L_freewheel_0"] - E_diode_freewheel
+    E_diode_loss = I_target * V_F * (result["t_flat"] - t_IGBT_on_flat) + E_diode_freewheel
+    E_cap_used = 0.5 * result["C_bank"] * (result["V_C0"]**2 - result["V_C_disconnect"]**2)
+    return {"E_cap_used": E_cap_used, "E_ESR_loss": E_ESR_loss, "E_IGBT_loss": E_IGBT_loss,
+            "E_coil_loss": E_coil_loss, "E_diode_loss": E_diode_loss}
+
+
 # For each series count, add parallel modules until the bank gives us the requested flat-top time
 def optimize_banks(coil, t_flat_target=1.0, n_series_max=6, n_parallel_max=1000):
     options = {}
@@ -347,6 +372,19 @@ def print_copper_cost_summary(copper_price_per_kg=COPPER_PRICE_EUR_PER_KG, n_tur
             )
 
     return tradeoff_data
+
+
+def print_energy_loss_summary(n_turns_options=(1, 2, 3), copper_added_percent=0, t_flat_target=1.0):
+    """Print loss percentages for the best bank at one copper level."""
+    print(f"\nEnergy losses at +{copper_added_percent}% copper (% of capacitor energy used)")
+    print(f"{'Turns':>5} | {'Bank':>9} | {'Used':>10} | {'ESR':>7} | {'IGBT':>7} | {'Coil':>7} | {'Diode':>7}")
+    for n_turns in n_turns_options:
+        result = find_best_bank(optimize_banks(calculate_coil(n_turns, copper_added_percent), t_flat_target, 5, 1000))
+        losses = calculate_energy_losses(result)
+        percent = lambda name: 100 * losses[name] / losses["E_cap_used"]
+        print(f"{n_turns:>5} | {result['n_series']}s x {result['n_parallel']}p | {losses['E_cap_used'] / 3.6e6:>7.2f} kWh | "
+              f"{percent('E_ESR_loss'):>6.2f}% | {percent('E_IGBT_loss'):>6.2f}% | "
+              f"{percent('E_coil_loss'):>6.2f}% | {percent('E_diode_loss'):>6.2f}%")
 
 
 # A shorter printout if we only want to see the best bank for every coil option
@@ -510,6 +548,7 @@ def plot_discharge_phases(result, show=True):
 if __name__ == "__main__":
     print("Kenneth's excellent supercapacitor discharger calculator")
     print_copper_cost_summary()
+    print_energy_loss_summary()
     #print_turn_copper_results()
     plot_discharge_phases(find_best_bank(optimize_banks(calculate_coil(n_turns=3, copper_added_percent=25), t_flat_target=1.0)))
     #plot_discharge_phases(find_best_bank(optimize_banks(calculate_coil(n_turns=2, copper_added_percent=0), t_flat_target=1.0)))

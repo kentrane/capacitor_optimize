@@ -7,10 +7,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import brentq
 
-#Results, for 0% extra copper:
-#for 1 second, 3 turns, 144 modules / 15 cabinets
-#For 1/2 field we would need 36 modules /4 cabinets
-#For 1/2 time we would need 128 modules / 13 cabinets
+######################################################
+# Results, for 0% extra copper:
+# for 1 second, 3 turns, 144 modules / 15 cabinets
+# For 1/2 field we would need 36 modules /4 cabinets
+# For 1/2 time we would need 128 modules / 13 cabinets
+######################################################
+
 
 # What we know / assume
 
@@ -221,6 +224,110 @@ def calculate_pulse(n_parallel, n_series, coil, module):
     }
 
 
+# Account for where the capacitor energy ends up over the complete pulse
+def calculate_energy_losses(pulse):
+    coil = pulse["coil"]
+    I_target = coil["I_target"]
+    s1 = pulse["s1"]
+    s2 = pulse["s2"]
+    t_target = pulse["t_target"]
+
+    # Current-squared integral during the uncontrolled RLC rise
+    integral_I2_rise = pulse["I_scale"]**2 * (
+        np.expm1(2 * s1 * t_target) / (2 * s1)
+        - 2 * np.expm1((s1 + s2) * t_target) / (s1 + s2)
+        + np.expm1(2 * s2 * t_target) / (2 * s2)
+    )
+
+    # Charge passes through the upper IGBT during the rise and its PWM on-time
+    Q_rise = pulse["C_bank"] * (pulse["V_C0"] - pulse["V_C_target"])
+    t_IGBT_on_flat = (
+        pulse["C_bank"] * (pulse["V_C_target"] - pulse["V_C_disconnect"])
+        / I_target
+    )
+
+    # During freewheel the magnetic energy is shared by the coil and diode
+    Q_freewheel = (
+        I_target * coil["L_coil"] / coil["R_coil"]
+        - V_F * pulse["t_freewheel"] / coil["R_coil"]
+    )
+    E_diode_freewheel = V_F * Q_freewheel
+
+    E_ESR_loss = pulse["R_ESR_bank"] * (
+        integral_I2_rise + I_target**2 * t_IGBT_on_flat
+    )
+    E_IGBT_loss = V_CE_sat * (Q_rise + I_target * t_IGBT_on_flat)
+    E_coil_loss = coil["R_coil"] * (
+        integral_I2_rise + I_target**2 * pulse["t_flat"]
+    )
+    E_coil_loss += pulse["E_L_freewheel_0"] - E_diode_freewheel
+    E_diode_loss = (
+        I_target * V_F * (pulse["t_flat"] - t_IGBT_on_flat)
+        + E_diode_freewheel
+    )
+    E_cap_used = 0.5 * pulse["C_bank"] * (
+        pulse["V_C0"]**2 - pulse["V_C_disconnect"]**2
+    )
+
+    return {
+        "E_cap_used": E_cap_used,
+        "E_ESR_loss": E_ESR_loss,
+        "E_IGBT_loss": E_IGBT_loss,
+        "E_coil_loss": E_coil_loss,
+        "E_diode_loss": E_diode_loss,
+    }
+
+
+def print_energy_loss_summary(cases, copper_added_percent=0):
+    print(
+        f"Energy destinations at +{copper_added_percent}% copper "
+        "(% of capacitor energy used)"
+    )
+    print(
+        f"{'Module':>12} | {'Turns':>5} | {'Bank':>11} | {'Used':>10} | "
+        f"{'ESR':>7} | {'IGBT':>7} | {'Coil':>7} | {'Diode':>7} | {'Accounted':>9}"
+    )
+    print("-" * 105)
+
+    for module in CAPACITOR_MODULES:
+        for n_turns in TURNS_TO_TRY:
+            case = next(
+                (
+                    case for case in cases
+                    if case["module"] is module
+                    and case["coil"]["n_turns"] == n_turns
+                    and case["coil"]["copper_added_percent"] == copper_added_percent
+                ),
+                None,
+            )
+            if case is None or case["pulse"] is None:
+                print(f"{module['name']:>12} | {n_turns:>5} | no bank found")
+                continue
+
+            pulse = case["pulse"]
+            losses = calculate_energy_losses(pulse)
+            E_cap_used = losses["E_cap_used"]
+            accounted = sum(
+                losses[name]
+                for name in ("E_ESR_loss", "E_IGBT_loss", "E_coil_loss", "E_diode_loss")
+            )
+
+            def percent(name):
+                return 100 * losses[name] / E_cap_used
+
+            bank = f"{pulse['n_series']}s x {pulse['n_parallel']}p"
+            print(
+                f"{module['name']:>12} | {n_turns:>5} | {bank:>11} | "
+                f"{E_cap_used / 3.6e6:>7.2f} kWh | "
+                f"{percent('E_ESR_loss'):>6.2f}% | "
+                f"{percent('E_IGBT_loss'):>6.2f}% | "
+                f"{percent('E_coil_loss'):>6.2f}% | "
+                f"{percent('E_diode_loss'):>6.2f}% | "
+                f"{100 * accounted / E_cap_used:>8.2f}%"
+            )
+    print()
+
+
 # Plot the three parts of the pulse for whichever case I am looking at
 def plot_pulse(pulse):
     coil = pulse["coil"]
@@ -379,6 +486,8 @@ if __name__ == "__main__":
                         f"mass {coil['m_copper_kg'] / 1e3:>5.2f} t, "
                         f"{pulse['n_series']}s x {pulse['n_parallel']}p = {pulse['n_modules']} modules / "
                         f"{case['n_cabinets']} cabinets, "
+                        f"copper {case['cost_copper_eur'] / 1e3:>6.1f} kEUR, "
+                        f"capacitors {case['cost_cabinets_eur'] / 1e3:>6.1f} kEUR, "
                         f"total {case['cost_total_eur'] / 1e3:>6.1f} kEUR"
                         f"{marker}"
                     )
@@ -401,9 +510,15 @@ if __name__ == "__main__":
                 f"  {module['name']}: +{best_case['coil']['copper_added_percent']}% Cu, "
                 f"{pulse['n_series']}s x {pulse['n_parallel']}p, "
                 f"{best_case['n_cabinets']} cabinets, "
-                f"{best_case['cost_total_eur'] / 1e3:.1f} kEUR"
+                f"copper {best_case['cost_copper_eur'] / 1e3:.1f} kEUR, "
+                f"capacitors {best_case['cost_cabinets_eur'] / 1e3:.1f} kEUR, "
+                f"total {best_case['cost_total_eur'] / 1e3:.1f} kEUR"
             )
     print()
+
+
+    print_energy_loss_summary(cases)
+    print_energy_loss_summary(cases, copper_added_percent=100)
 
 
     # Plot the case selected near the top
